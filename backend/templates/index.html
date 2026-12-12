@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <script>if (localStorage.getItem("drishti_theme") === "light") document.documentElement.classList.add("light");</script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Drishti — Real-time Vernacular Supply Chain Auditor</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="{% load static %}{% static 'css/app.css' %}" />
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+  <div id="app" class="min-h-screen flex flex-col">
+    <!-- Top bar -->
+    <header id="topbar" class="hidden sticky top-0 z-40 bg-slate-900/90 backdrop-blur border-b border-slate-800">
+      <div class="max-w-5xl mx-auto px-4 py-3 flex items-center justify-between">
+        <div class="flex items-center gap-3">
+          <button id="btn-back" class="hidden w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 flex items-center justify-center text-slate-300" title="Back">←</button>
+          <img src="{% load static %}{% static 'img/Glogo.png' %}" alt="Drishti" class="w-11 h-11 rounded-xl object-contain" />
+        </div>
+        <div class="flex items-center gap-2">
+          <span id="hdr-role" class="text-[11px] px-2 py-1 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30"></span>
+          <span id="hdr-store" class="text-[11px] px-2 py-1 rounded-full bg-slate-800 text-slate-300"></span>
+          <button id="btn-theme" class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 flex items-center justify-center text-slate-300" title="Toggle theme">☀</button>
+          <button id="btn-logout" class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700">Logout</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Offline badge -->
+    <div id="offline-badge" class="hidden fixed top-3 left-1/2 -translate-x-1/2 z-50 px-3 py-1.5 rounded-full bg-amber-500/90 text-slate-900 text-xs font-semibold shadow-lg">
+      Offline — scanning saved locally
+    </div>
+
+    <main id="view" class="flex-1 w-full max-w-5xl mx-auto px-4 py-6"></main>
+  </div>
+
+  <!-- Claim confirm modal -->
+  <div id="claim-modal" class="hidden fixed inset-0 z-50 bg-black/70 flex items-end sm:items-center justify-center p-4">
+    <div class="w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl p-5">
+      <h3 class="font-semibold text-lg mb-1">Spoken Claim Confirmation</h3>
+      <p class="text-sm text-slate-400 mb-4">Say <span class="text-emerald-400 font-medium">"Haan, bhej do"</span> or type the phrase to confirm dispatch.</p>
+      <div id="claim-summary" class="text-sm space-y-1 mb-4"></div>
+      <div class="flex gap-2">
+        <input id="claim-phrase" type="text" placeholder="Confirmation phrase…"
+               class="flex-1 bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-blue-500" />
+        <button id="claim-confirm-btn" class="px-4 py-2 rounded-lg text-sm font-medium" style="background: rgb(30 58 138); color: #fff;">Confirm</button>
+      </div>
+      <button id="claim-cancel-btn" class="mt-2 text-xs text-slate-400 hover:text-slate-200">Cancel claim</button>
+    </div>
+  </div>
+
+  <script src="{% load static %}{% static 'js/app.js' %}"></script>
+</body>
+</html>
