@@ -1,4 +1,5 @@
 import logging
+import re
 
 from django.db.models import Count, Q, Sum
 from django.utils import timezone
@@ -35,6 +36,7 @@ from .serializers import (
 )
 from .services import claims as claim_service
 from .services import gemini as gemini_service
+from .services import tabular as tabular_service
 from .services import tools as tool_exec
 
 logger = logging.getLogger(__name__)
@@ -112,8 +114,12 @@ class PurchaseOrderListCreateView(APIView):
         if uploaded.size > 10 * 1024 * 1024:
             return Response({"detail": "File too large (max 10 MB)."}, status=400)
         ctype = uploaded.content_type or ""
-        if not (ctype == "application/pdf" or ctype.startswith("image/")):
-            return Response({"detail": "Only PDF or image files are allowed."}, status=400)
+        if not (
+            ctype == "application/pdf"
+            or ctype.startswith("image/")
+            or tabular_service.is_tabular(uploaded.name or "", ctype)
+        ):
+            return Response({"detail": "Only PDF, image, CSV or Excel files are allowed."}, status=400)
         po = PurchaseOrder.objects.create(
             po_number=uploaded.name.rsplit(".", 1)[0].upper().replace("-", " ")[:100] or "PO-UPLOAD",
             supplier=supplier,
@@ -135,9 +141,14 @@ class PurchaseOrderListCreateView(APIView):
     def _parse(self, po: PurchaseOrder, uploaded) -> dict:
         uploaded.open()
         try:
-            parsed = gemini_service.parse_purchase_order(
-                uploaded, uploaded.name, uploaded.content_type or ""
-            )
+            if tabular_service.is_tabular(uploaded.name or "", uploaded.content_type or ""):
+                parsed = tabular_service.parse_upload(
+                    uploaded.read(), uploaded.name or "", uploaded.content_type or ""
+                )
+            else:
+                parsed = gemini_service.parse_purchase_order(
+                    uploaded, uploaded.name, uploaded.content_type or ""
+                )
         finally:
             uploaded.close()
         po.parsed_json = parsed or {}
@@ -220,6 +231,14 @@ class PurchaseOrderDetailView(APIView):
             PurchaseOrderListCreateView.parse_po(po)
         return Response(PurchaseOrderSerializer(po).data)
 
+    def delete(self, request, pk):
+        qs = PurchaseOrder.objects.all()
+        if user_role(request.user) == Role.AUDITOR:
+            qs = qs.filter(store_id=getattr(getattr(request.user, "profile", None), "store_id", None))
+        po = qs.get(pk=pk)
+        po.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
 
 def json_safe(obj):
     import json
@@ -251,6 +270,12 @@ class AuditSessionListCreateView(APIView):
                 store_id=getattr(getattr(request.user, "profile", None), "store_id", None)
             )
         po = po_qs.get(pk=po_id)
+        # Reuse an in-progress session for this PO instead of stacking duplicates.
+        existing = AuditSession.objects.filter(
+            po=po, auditor=request.user, status=AuditSession.Status.ACTIVE
+        ).first()
+        if existing:
+            return Response(AuditSessionSerializer(existing).data)
         profile = getattr(request.user, "profile", None)
         session = AuditSession.objects.create(
             po=po,
@@ -309,9 +334,11 @@ class SessionScanView(APIView):
         session = _get_session(request, pk)
         payload = (request.data.get("qr_payload") or "").strip()
         sku = (request.data.get("sku_code") or "").strip()
+        if not payload and not sku:
+            return Response({"detail": "qr_payload or sku_code required."}, status=400)
 
         # Try to resolve SKU from PO items by sku_code or QR payload match.
-        po_items = session.po.items.all()
+        po_items = list(session.po.items.all())
         matched = None
         for pi in po_items:
             if sku and pi.sku_code.lower() == sku.lower():
@@ -320,28 +347,44 @@ class SessionScanView(APIView):
             if payload and pi.sku_code.lower() in payload.lower():
                 matched = pi
                 break
-        if not matched and sku:
-            # Unknown SKU — still record it so nothing is lost.
-            matched = None
+        if not matched and payload:
+            # Barcode payloads may embed the SKU as a token — try exact token match.
+            for token in re.findall(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*", payload):
+                for pi in po_items:
+                    if pi.sku_code.lower() == token.lower():
+                        matched = pi
+                        break
+                if matched:
+                    break
 
-        item = ScannedItem.objects.filter(session=session, sku_code=(matched.sku_code if matched else sku)).first()
+        effective_sku = matched.sku_code if matched else (sku or payload[:100])
+        item = ScannedItem.objects.filter(session=session, sku_code=effective_sku).first()
         if not item:
             item = ScannedItem.objects.create(
                 session=session,
                 po_item=matched,
-                sku_code=matched.sku_code if matched else sku,
-                name=matched.name if matched else sku,
+                sku_code=effective_sku,
+                name=matched.name if matched else (sku or payload[:255]),
                 qr_payload=payload,
             )
         else:
             item.qr_payload = payload or item.qr_payload
+            if matched and not item.po_item:
+                item.po_item = matched
 
         if request.data.get("batch"):
             item.batch = request.data["batch"]
         if request.data.get("expiry"):
             item.expiry = request.data["expiry"]
-        if request.data.get("qty_verified") is not None:
-            item.qty_verified = int(request.data["qty_verified"])
+        qty_raw = request.data.get("qty_verified")
+        if qty_raw in (None, ""):
+            # A scan with no explicit qty counts as one verified unit.
+            item.qty_verified += 1
+        else:
+            try:
+                item.qty_verified = int(float(qty_raw))
+            except (TypeError, ValueError):
+                return Response({"detail": "qty_verified must be a number."}, status=400)
         item.save()
 
         _log(

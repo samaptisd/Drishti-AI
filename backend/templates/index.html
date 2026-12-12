@@ -6,6 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Drishti — Real-time Vernacular Supply Chain Auditor</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script src="{% load static %}{% static 'js/vendor/html5-qrcode.min.js' %}"></script>
   <link rel="stylesheet" href="{% load static %}{% static 'css/app.css' %}" />
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen">
@@ -49,6 +50,6 @@
     </div>
   </div>
 
-  <script src="{% load static %}{% static 'js/app.js' %}"></script>
+  <script src="{% load static %}{% static 'js/app.js' %}?v=7"></script>
 </body>
 </html>

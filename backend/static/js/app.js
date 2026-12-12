@@ -40,7 +40,15 @@ async function api(path, { method = "GET", body, form } = {}) {
     throw new Error("Unauthorized");
   }
   const data = res.status === 204 ? null : await res.json().catch(() => null);
-  if (!res.ok) throw new Error(data?.detail || `HTTP ${res.status}`);
+  if (!res.ok) {
+    let msg = data?.detail;
+    if (!msg && data && typeof data === "object") {
+      msg = Object.entries(data)
+        .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`)
+        .join(" · ");
+    }
+    throw new Error(msg || `HTTP ${res.status}`);
+  }
   return data;
 }
 
@@ -169,6 +177,7 @@ async function queueOrSend(kind, payload) {
     return await api(`/audit-sessions/${state.session.id}/${kind}/`, { method: "POST", body: payload });
   } catch (e) {
     await IDB.put({ kind, payload, session_id: state.session.id });
+    setTimeout(() => { if (navigator.onLine) syncQueue().catch(() => {}); }, 5000);
     return { queued: true, error: e.message };
   }
 }
@@ -225,6 +234,7 @@ window.addEventListener("hashchange", render);
 async function render() {
   stopCamera();
   stopListening();
+  stopQRScanner();
   try { speechSynthesis.cancel(); } catch {}
   const name = (location.hash.replace("#/", "") || "login");
   const fn = routes[name] || screenLogin;
@@ -259,9 +269,9 @@ function updateTopbar(name) {
   } else {
     back.classList.add("hidden");
   }
-  $("#hdr-role").textContent = role().toUpperCase();
-  $("#hdr-store").textContent = state.user?.profile?.store?.name || "";
-  $("#hdr-sub").textContent = state.user?.email || "";
+  const hdrRole = $("#hdr-role"); if (hdrRole) hdrRole.textContent = role().toUpperCase();
+  const hdrStore = $("#hdr-store"); if (hdrStore) hdrStore.textContent = state.user?.profile?.store?.name || "";
+  const hdrSub = $("#hdr-sub"); if (hdrSub) hdrSub.textContent = state.user?.email || "";
 }
 
 function logout() {
@@ -532,7 +542,7 @@ async function screenPO() {
     <h2 class="text-lg font-semibold">Upload Purchase Order</h2>
     <div class="card">
       <label class="label">One-click upload — PDF, image or digital invoice</label>
-      <input id="po-file" type="file" accept=".pdf,image/*" class="input mb-3" />
+      <input id="po-file" type="file" accept=".pdf,image/*,.csv,.xlsx,.txt" class="input mb-3" />
       <div class="flex gap-2">
         <button id="po-upload" class="btn btn-primary flex-1">Upload & Parse with Drishti</button>
         <button id="po-refresh" class="btn btn-ghost">↻</button>
@@ -563,15 +573,16 @@ async function screenPO() {
 function poCard(po) {
   const st = { uploaded: "bg-slate-700 text-slate-300", parsed: "bg-sky-500/15 text-sky-300 border-sky-500/30", verified: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30", audited: "bg-violet-500/15 text-violet-300 border-violet-500/30" }[po.status] || "bg-slate-700 text-slate-300";
   return `
-  <div class="flex items-center justify-between border border-slate-800 rounded-xl p-3">
-    <div>
+  <div class="flex flex-wrap items-center justify-between gap-2 border border-slate-800 rounded-xl p-3">
+    <div class="min-w-0">
       <div class="font-medium text-sm">#${esc(po.po_number)}</div>
       <div class="text-xs text-slate-400">${esc(po.supplier?.name || "Unknown supplier")} · ${po.expected_total} units · ${po.item_count} SKUs</div>
     </div>
-    <div class="flex items-center gap-2">
+    <div class="flex flex-wrap items-center gap-2 justify-end">
       <span class="chip ${st}">${po.status}</span>
       <button class="btn btn-ghost !py-1.5 !px-3 text-xs" onclick="showPODetail(${po.id})">View</button>
       <button class="btn btn-primary !py-1.5 !px-3 text-xs" onclick="startAudit(${po.id})">Audit →</button>
+      <button class="btn btn-ghost !py-1.5 !px-2 text-xs text-red-400" onclick="deletePO(${po.id})" title="Delete PO">🗑</button>
     </div>
   </div>`;
 }
@@ -579,6 +590,12 @@ function poCard(po) {
 async function uploadPO() {
   const f = $("#po-file").files[0];
   if (!f) return alert("Choose a PO file first.");
+  const ctype = f.type || "";
+  const okType = ctype === "application/pdf" || ctype.startsWith("image/") || /\.(csv|xlsx|txt)$/i.test(f.name);
+  if (!okType) {
+    return alert("Only PDF, image, CSV or Excel files are supported (PDF, PNG, JPG, CSV, XLSX…).");
+  }
+  if (f.size > 10 * 1024 * 1024) return alert("File too large (max 10 MB).");
   const statusEl = $("#po-parse-status");
   statusEl.textContent = "Uploading & parsing with Drishti…";
   const form = new FormData();
@@ -595,8 +612,16 @@ async function uploadPO() {
 }
 
 async function showPODetail(id) {
-  const po = await api(`/purchase-orders/${id}/`);
+  let po;
+  try {
+    po = await api(`/purchase-orders/${id}/`);
+  } catch (e) {
+    toast("Could not load PO: " + e.message);
+    return;
+  }
+  if (!po) { toast("PO not found"); return; }
   state.po = po;
+  const items = po.items || [];
   $("#po-detail").innerHTML = `
   <div class="card">
     <div class="flex items-start justify-between mb-3">
@@ -609,7 +634,7 @@ async function showPODetail(id) {
     <table class="w-full text-sm">
       <thead><tr class="text-left text-xs text-slate-500"><th class="pb-2">SKU</th><th class="pb-2">Item</th><th class="pb-2 text-right">Expected</th><th class="pb-2">EXP</th></tr></thead>
       <tbody>
-        ${po.items.map((i) => `<tr class="border-t border-slate-800"><td class="py-2 font-mono text-xs">${esc(i.sku_code)}</td><td>${esc(i.name)}</td><td class="text-right">${i.expected_qty} ${esc(i.unit)}</td><td class="text-xs text-slate-400">${esc(i.expected_exp || "—")}</td></tr>`).join("")}
+        ${items.map((i) => `<tr class="border-t border-slate-800"><td class="py-2 font-mono text-xs">${esc(i.sku_code)}</td><td>${esc(i.name)}</td><td class="text-right">${i.expected_qty} ${esc(i.unit)}</td><td class="text-xs text-slate-400">${esc(i.expected_exp || "—")}</td></tr>`).join("")}
       </tbody>
     </table>
     <div class="text-xs text-slate-500 mt-2">Total expected: <b class="text-slate-300">${po.expected_total} units</b></div>
@@ -619,6 +644,17 @@ async function showPODetail(id) {
       <button class="btn btn-primary flex-1" onclick="startAudit(${po.id})">Verify & Start Audit →</button>
     </div>
   </div>`;
+}
+
+async function deletePO(id) {
+  if (!confirm("Delete this PO and all its audit sessions, scans and claims?")) return;
+  try {
+    await api(`/purchase-orders/${id}/`, { method: "DELETE" });
+    toast("PO deleted");
+    render();
+  } catch (e) {
+    alert("Could not delete PO: " + e.message);
+  }
 }
 
 async function poAction(id, action) {
@@ -641,18 +677,104 @@ async function startAudit(poId) {
 /* ============================================================
    SCREEN 4 — QR Scan & Database Save
    ============================================================ */
+/* ---- QR / barcode camera scanner (html5-qrcode) ---- */
+let qrScanner = null;
+let qrLastScanAt = 0;
+
+const QR_FORMATS = [
+  "QR_CODE", "DATA_MATRIX", "AZTEC",
+  "CODE_128", "CODE_39", "CODE_93", "CODABAR", "ITF",
+  "EAN_13", "EAN_8", "UPC_A", "UPC_E", "PDF_417",
+];
+
+function stopQRScanner() {
+  if (qrScanner) {
+    try { qrScanner.stop().catch(() => {}); } catch {}
+    try { qrScanner.clear(); } catch {}
+    qrScanner = null;
+  }
+}
+
+async function startQRScanner() {
+  if (qrScanner) return;
+  const status = $("#qr-cam-status");
+  if (typeof Html5Qrcode === "undefined") {
+    if (status) status.textContent = "Scanner library failed to load — use manual entry or refresh.";
+    return;
+  }
+  qrScanner = new Html5Qrcode("qr-reader");
+  const cfg = {
+    fps: 8,
+    qrbox: { width: 260, height: 160 },
+    aspectRatio: 1.0,
+    formatsToSupport: QR_FORMATS,
+  };
+  const attempts = [{ facingMode: "environment" }, { facingMode: "user" }, {}];
+  let lastErr = null;
+  for (const constraints of attempts) {
+    try {
+      await qrScanner.start(constraints, cfg, (decoded) => onQRDecode(decoded), () => {});
+      lastErr = null;
+      break;
+    } catch (e) {
+      lastErr = e;
+      try { qrScanner.clear(); } catch {}
+      qrScanner = new Html5Qrcode("qr-reader");
+    }
+  }
+  if (lastErr) {
+    qrScanner = null;
+    if (status) status.textContent = "Camera unavailable: " + (lastErr?.message || lastErr) + " — check permission or use manual entry.";
+    return;
+  }
+  const btn = $("#qr-cam-toggle");
+  if (btn) btn.textContent = "Stop Cam";
+  if (status) status.textContent = "Point camera at a QR code or barcode…";
+}
+
+function onQRDecode(text) {
+  const now = Date.now();
+  if (now - qrLastScanAt < 1800) return; // debounce duplicate reads
+  qrLastScanAt = now;
+  saveScanResult({ qr_payload: text });
+}
+
+async function saveScanResult(payload) {
+  const log = $("#qr-scan-log");
+  const res = await queueOrSend("scan", payload);
+  if (!log) return;
+  if (res?.queued) {
+    log.insertAdjacentHTML("afterbegin", `<div class="card !p-3 text-sm border-amber-500/30"><span class="text-amber-300">Saved locally — will sync</span><div class="text-xs text-slate-500 font-mono break-all">${esc(payload.qr_payload || payload.sku_code)}</div></div>`);
+    return;
+  }
+  const it = res.item;
+  log.insertAdjacentHTML("afterbegin", `<div class="card !p-3 text-left border-emerald-500/30">
+    <div class="text-emerald-400 font-medium">✓ ${esc(it.name || it.sku_code)} — counted ${it.qty_verified}</div>
+    <div class="text-xs mt-1 text-slate-400">SKU: ${esc(it.sku_code)}${it.batch ? ` | Batch: ${esc(it.batch)}` : ""}${it.expiry ? ` | EXP: ${esc(it.expiry)}` : ""}${res.matched_po_item ? "" : " | not on PO"}</div>
+    ${payload.qr_payload ? `<div class="text-[11px] text-slate-500 font-mono break-all mt-1">${esc(payload.qr_payload)}</div>` : ""}
+  </div>`);
+  log.scrollTop = 0;
+  speak(`Scanned ${it.name || it.sku_code}`);
+}
+
 async function screenQR() {
-  if (!state.session) { await pickSession(); if (!state.session) return navigate("po"); }
+  await pickSession();
+  if (!state.session) return navigate("po");
   view().innerHTML = `
   <div class="max-w-md mx-auto space-y-4">
-    <h2 class="text-lg font-semibold">QR Scan & Database Save</h2>
-    <div class="card text-center">
-      <div class="chip bg-red-500/10 text-red-300 border-red-500/30 mb-3"><span class="rec-dot"></span> QR SCANNER — ACTIVE</div>
-      <div class="w-48 h-48 mx-auto rounded-xl border-2 border-dashed border-emerald-500/40 flex items-center justify-center bg-slate-950">
-        <div class="text-4xl">▦</div>
+    <h2 class="text-lg font-semibold">QR & Barcode Scan</h2>
+    <div class="text-xs text-slate-400 -mt-2">Scanning into <span class="text-sky-300 font-medium">PO #${esc(state.session.po_number)}</span></div>
+    <div class="card">
+      <div class="flex items-center justify-between mb-2">
+        <div class="chip bg-red-500/10 text-red-300 border-red-500/30"><span class="rec-dot"></span> CAMERA SCANNER</div>
+        <button id="qr-cam-toggle" class="btn btn-ghost !py-1 !px-3 text-xs">Start Cam</button>
       </div>
-      <p class="text-xs text-slate-500 mt-3">Scan any carton/item QR code or GS1 barcode.<br/>Resolving SKU, batch, expiry → Cloud DB.</p>
+      <div id="qr-reader" class="w-full rounded-xl overflow-hidden bg-black aspect-[4/3]"></div>
+      <p id="qr-cam-status" class="text-[11px] text-slate-500 mt-2">Tap “Start Cam” and point at a QR code or barcode (QR, Code-128, EAN, UPC…).</p>
     </div>
+
+    <div id="qr-scan-log" class="space-y-2"></div>
+
     <div class="card space-y-2">
       <label class="label">Manual entry (camera fallback)</label>
       <input id="qr-sku" class="input" placeholder="SKU code e.g. SKU-402" />
@@ -660,7 +782,7 @@ async function screenQR() {
         <input id="qr-batch" class="input" placeholder="Batch e.g. B24-098" />
         <input id="qr-exp" class="input" placeholder="EXP MM/YYYY" />
       </div>
-      <input id="qr-qty" type="number" min="0" class="input" placeholder="Qty verified" />
+      <input id="qr-qty" type="number" min="0" class="input" placeholder="Qty verified (blank = 1 per scan)" />
       <button id="qr-save" class="btn btn-primary w-full">Verify & Save to DB</button>
       <div id="qr-result" class="text-sm"></div>
     </div>
@@ -670,24 +792,23 @@ async function screenQR() {
       <button class="btn btn-primary flex-1" onclick="navigate('recon')">Reconcile →</button>
     </div>
   </div>`;
+
+  $("#qr-cam-toggle").onclick = async () => {
+    if (qrScanner) { stopQRScanner(); $("#qr-cam-toggle").textContent = "Start Cam"; $("#qr-cam-status").textContent = "Camera stopped."; }
+    else await startQRScanner();
+  };
   $("#qr-save").onclick = async () => {
+    const sku = $("#qr-sku").value.trim();
+    if (!sku) return alert("Enter SKU or scan a code.");
+    const qty = $("#qr-qty").value.trim();
     const payload = {
-      sku_code: $("#qr-sku").value.trim(),
-      qr_payload: $("#qr-sku").value.trim(),
+      sku_code: sku,
+      qr_payload: sku,
       batch: $("#qr-batch").value.trim(),
       expiry: $("#qr-exp").value.trim(),
-      qty_verified: parseInt($("#qr-qty").value || "0", 10),
     };
-    if (!payload.sku_code) return alert("Enter SKU or scan a code.");
-    const res = await queueOrSend("scan", payload);
-    if (res?.queued) { toast("Saved locally — will sync"); $("#qr-result").innerHTML = `<span class="text-amber-300">Saved locally (offline queue)</span>`; }
-    else {
-      const it = res.item;
-      $("#qr-result").innerHTML = `<div class="card !p-3 text-left border-emerald-500/30">
-        <div class="text-emerald-400 font-medium">✓ QR VERIFIED & SAVED TO DB</div>
-        <div class="text-xs mt-1">SKU: ${esc(it.sku_code)} | ${esc(it.name)}<br/>Batch: ${esc(it.batch || "—")} | EXP: ${esc(it.expiry || "—")}<br/>Qty: ${it.qty_verified} | Status: Saved to Cloud DB</div></div>`;
-      speak(`QR verified — ${it.name || it.sku_code} saved`);
-    }
+    if (qty) payload.qty_verified = parseInt(qty, 10);
+    await saveScanResult(payload);
     $("#qr-sku").value = $("#qr-batch").value = $("#qr-exp").value = $("#qr-qty").value = "";
     refreshSession();
   };
@@ -699,7 +820,12 @@ async function screenQR() {
 async function pickSession() {
   if (state.session) return state.session;
   const sessions = await api("/audit-sessions/?status=active").catch(() => []);
-  if (sessions.length) { state.session = sessions[0]; return state.session; }
+  if (sessions.length) {
+    // Prefer the active session for the PO currently in context.
+    const match = state.po?.id ? sessions.find((s) => s.po === state.po.id) : null;
+    state.session = match || sessions[0];
+    return state.session;
+  }
   const pos = await api("/purchase-orders/").catch(() => []);
   const po = pos.find((p) => p.status !== "audited") || pos[0];
   if (po) { state.session = await api("/audit-sessions/", { method: "POST", body: { po_id: po.id, language: state.language } }); return state.session; }
@@ -1046,6 +1172,20 @@ async function screenRecon() {
   </div>`;
 
   $("#btn-claim").onclick = draftClaim;
+}
+
+async function endSession() {
+  if (!state.session) return;
+  try {
+    await api(`/audit-sessions/${state.session.id}/end/`, { method: "POST" });
+    toast("Audit session ended");
+  } catch (e) {
+    alert("Could not end session: " + e.message);
+    return;
+  }
+  state.session = null;
+  stopEverything();
+  navigate("po");
 }
 
 function statusChip(st) {
