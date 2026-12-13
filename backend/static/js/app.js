@@ -55,7 +55,13 @@ async function api(path, { method = "GET", body, form } = {}) {
 function role() { return state.user?.profile?.role || "auditor"; }
 function isManagerPlus() { return ["manager", "admin", "owner"].includes(role()); }
 function isAdmin() { return ["admin", "owner"].includes(role()); }
-function storeId() { return state.user?.profile?.store?.id || state.store?.id; }
+function storeId() { return state.store?.id || state.user?.profile?.store?.id; }
+
+function setStore(st) {
+  state.store = st || null;
+  if (st) localStorage.setItem("drishti_store", JSON.stringify(st));
+  else localStorage.removeItem("drishti_store");
+}
 
 /* ---- Text-to-speech with locale-aware voice selection ---- */
 let _voices = [];
@@ -270,7 +276,7 @@ function updateTopbar(name) {
     back.classList.add("hidden");
   }
   const hdrRole = $("#hdr-role"); if (hdrRole) hdrRole.textContent = role().toUpperCase();
-  const hdrStore = $("#hdr-store"); if (hdrStore) hdrStore.textContent = state.user?.profile?.store?.name || "";
+  const hdrStore = $("#hdr-store"); if (hdrStore) hdrStore.textContent = state.store?.name || state.user?.profile?.store?.name || "";
   const hdrSub = $("#hdr-sub"); if (hdrSub) hdrSub.textContent = state.user?.email || "";
 }
 
@@ -496,8 +502,17 @@ async function screenWelcome() {
     }, 800);
   };
 
+  $("#w-store").onchange = (e) => {
+    const st = stores.find((s) => s.id == e.target.value);
+    setStore(st ? { id: st.id, name: st.name, hub: st.hub, city: st.city } : null);
+    const hdr = $("#hdr-store");
+    if (hdr) hdr.textContent = st ? st.name : (state.user?.profile?.store?.name || "");
+  };
+
   $("#w-next").onclick = async () => {
     const sid = $("#w-store").value;
+    const sel = stores.find((s) => s.id == sid);
+    setStore(sel ? { id: sel.id, name: sel.name, hub: sel.hub, city: sel.city } : null);
     if (sid && state.user?.profile) {
       // Persist language preference server-side if endpoint exists; local is enough for MVP.
       state.user.profile.language = state.language;
@@ -536,7 +551,8 @@ async function runDiagnostics() {
    SCREEN 3 — PO Upload & Verification
    ============================================================ */
 async function screenPO() {
-  const pos = await api("/purchase-orders/").catch(() => []);
+  const sid = storeId();
+  const pos = await api(`/purchase-orders/${sid ? `?store=${sid}` : ""}`).catch(() => []);
   view().innerHTML = `
   <div class="max-w-2xl mx-auto space-y-4">
     <h2 class="text-lg font-semibold">Upload Purchase Order</h2>
@@ -819,14 +835,16 @@ async function screenQR() {
    ============================================================ */
 async function pickSession() {
   if (state.session) return state.session;
-  const sessions = await api("/audit-sessions/?status=active").catch(() => []);
+  let sessions = await api("/audit-sessions/?status=active").catch(() => []);
+  const sid = storeId();
+  if (sid) sessions = sessions.filter((s) => s.store === sid);
   if (sessions.length) {
     // Prefer the active session for the PO currently in context.
     const match = state.po?.id ? sessions.find((s) => s.po === state.po.id) : null;
     state.session = match || sessions[0];
     return state.session;
   }
-  const pos = await api("/purchase-orders/").catch(() => []);
+  const pos = await api(`/purchase-orders/${sid ? `?store=${sid}` : ""}`).catch(() => []);
   const po = pos.find((p) => p.status !== "audited") || pos[0];
   if (po) { state.session = await api("/audit-sessions/", { method: "POST", body: { po_id: po.id, language: state.language } }); return state.session; }
   return null;
@@ -1183,6 +1201,7 @@ async function endSession() {
     alert("Could not end session: " + e.message);
     return;
   }
+  state.lastSession = state.session;
   state.session = null;
   stopEverything();
   navigate("po");
@@ -1759,7 +1778,8 @@ async function screenLogout() {
   }
   await syncQueue().catch(() => {});
   stopCamera();
-  const s = state.session;
+  const s0 = state.session || state.lastSession;
+  const s = s0?.id ? await api(`/audit-sessions/${s0.id}/`).catch(() => s0) : s0;
   const totals = s ? tallyTotals(s) : { verified: 0, expected: 0, flags: 0 };
   const dur = s?.started_at ? Math.max(1, Math.round((Date.now() - new Date(s.started_at)) / 60000)) : 0;
 
@@ -1769,7 +1789,7 @@ async function screenLogout() {
     <h2 class="text-xl font-semibold">Session Completed</h2>
     <div class="card text-left space-y-2 text-sm">
       <div class="flex justify-between"><span class="text-slate-400">Auditor</span><b>${esc(state.user?.username || "")}</b></div>
-      <div class="flex justify-between"><span class="text-slate-400">Store</span><b>${esc(state.user?.profile?.store?.name || "")}</b></div>
+      <div class="flex justify-between"><span class="text-slate-400">Store</span><b>${esc(state.store?.name || state.user?.profile?.store?.name || "")}</b></div>
       <div class="flex justify-between"><span class="text-slate-400">PO</span><b>#${esc(s?.po_number || "—")}</b></div>
       <div class="flex justify-between"><span class="text-slate-400">Duration</span><b>${dur} min</b></div>
       <div class="flex justify-between"><span class="text-slate-400">Total Items</span><b>${totals.expected} (${totals.verified} verified, ${totals.flags} flagged)</b></div>
